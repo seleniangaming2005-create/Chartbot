@@ -1,0 +1,137 @@
+import express from "express";
+import path from "path";
+import { fileURLToPath } from "url";
+import dotenv from "dotenv";
+import cors from "cors";
+import sqlite3 from "sqlite3";
+import { open } from "sqlite";
+import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
+import fetch from "node-fetch";
+
+// Load .env
+dotenv.config();
+
+// Setup __dirname in ES module
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(express.static(path.join(__dirname, "public"))); // serve chat.html
+
+// Database setup
+let db;
+(async () => {
+  db = await open({
+    filename: "./database.db",
+    driver: sqlite3.Database,
+  });
+
+  // Create users table if not exists
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE,
+      password TEXT
+    )
+  `);
+})();
+
+// JWT secret
+const JWT_SECRET = "supersecret"; // you can change this
+
+// ====================== AUTH ROUTES ======================
+
+// Signup
+app.post("/signup", async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    const hashed = await bcrypt.hash(password, 10);
+
+    await db.run("INSERT INTO users (username, password) VALUES (?, ?)", [
+      username,
+      hashed,
+    ]);
+
+    res.json({ message: "Signup successful!" });
+  } catch (err) {
+    console.error(err);
+    res.status(400).json({ error: "User already exists or invalid data" });
+  }
+});
+
+// Login
+app.post("/login", async (req, res) => {
+  try {
+    const { username, password } = req.body;
+    const user = await db.get("SELECT * FROM users WHERE username = ?", [
+      username,
+    ]);
+
+    if (!user) return res.status(400).json({ error: "User not found" });
+
+    const valid = await bcrypt.compare(password, user.password);
+    if (!valid) return res.status(400).json({ error: "Invalid password" });
+
+    const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: "1h" });
+    res.json({ message: "Login successful!", token });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Server error" });
+  }
+});
+
+// Middleware to check JWT
+function authenticate(req, res, next) {
+  const authHeader = req.headers["authorization"];
+  if (!authHeader) return res.status(401).json({ error: "No token" });
+
+  const token = authHeader.split(" ")[1];
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.status(403).json({ error: "Invalid token" });
+    req.user = user;
+    next();
+  });
+}
+
+// ====================== CHAT ROUTE ======================
+
+app.post("/chat", async (req, res) => {
+  try {
+    const { message } = req.body;
+
+    // Call OpenRouter API
+    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${process.env.OPENROUTER_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: "openai/gpt-3.5-turbo", // you can change to any available model
+        messages: [{ role: "user", content: message }]
+      })
+    });
+
+    const data = await response.json();
+
+    // Safely extract reply
+    const reply =
+      data?.choices?.[0]?.message?.content ||
+      "⚠️ Sorry, I didn’t get a reply.";
+
+    res.json({ reply }); // ✅ Always return { reply: ... }
+  } catch (error) {
+    console.error("Chat error:", error);
+    res.json({ reply: "⚠️ Error processing your request." });
+  }
+});
+
+// ====================== START SERVER ======================
+
+const PORT = 3000;
+app.listen(PORT, () => {
+  console.log(`🚀 Server running at http://localhost:${PORT}`);
+});
